@@ -394,11 +394,18 @@ impl Default for SmoothHinting {
 
 pub type Blob = Arc<dyn AsRef<[u8]> + Send + Sync>;
 
-fn blob_from_font_data(data: &FontData) -> Blob {
-    match data.clone().font {
-        Cow::Borrowed(bytes) => Arc::new(bytes) as Blob,
-        Cow::Owned(bytes) => Arc::new(bytes) as Blob,
+/// Keep the definitions' immutable allocation alive for the font parser. Cloning `FontData`
+/// would deep-copy owned system fonts even though both users only read the same bytes.
+struct SharedFontData(Arc<FontData>);
+
+impl AsRef<[u8]> for SharedFontData {
+    fn as_ref(&self) -> &[u8] {
+        self.0.font.as_ref()
     }
+}
+
+fn blob_from_font_data(data: &Arc<FontData>) -> Blob {
+    Arc::new(SharedFontData(Arc::clone(data)))
 }
 
 /// Describes the font data and the sizes to use.
@@ -1413,6 +1420,31 @@ mod tests {
     }
 
     #[expect(clippy::print_stdout)]
+    #[test]
+    fn font_blob_shares_owned_bytes_and_releases_last_reader() {
+        let data = Arc::new(FontData::from_owned(vec![13, 29, 41, 71]));
+        let weak = Arc::downgrade(&data);
+        let address = data.font.as_ptr();
+        let first = blob_from_font_data(&data);
+        let second = blob_from_font_data(&data);
+        assert_eq!(first.as_ref().as_ref().as_ptr(), address);
+        assert_eq!(second.as_ref().as_ref().as_ptr(), address);
+        drop(data);
+        drop(first);
+        assert_eq!(second.as_ref().as_ref(), &[13, 29, 41, 71]);
+        assert!(weak.upgrade().is_some());
+        drop(second);
+        assert!(weak.upgrade().is_none(), "sharing must not permanently leak system fonts");
+    }
+
+    #[test]
+    fn font_blob_preserves_static_bytes() {
+        static BYTES: &[u8] = &[17, 31, 47];
+        let blob = blob_from_font_data(&Arc::new(FontData::from_static(BYTES)));
+        assert_eq!(blob.as_ref().as_ref().as_ptr(), BYTES.as_ptr());
+        assert_eq!(blob.as_ref().as_ref(), BYTES);
+    }
+
     #[test]
     fn test_split_paragraphs() {
         for pixels_per_point in [1.0, 2.0_f32.sqrt(), 2.0] {

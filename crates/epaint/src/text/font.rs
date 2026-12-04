@@ -5,7 +5,8 @@ use emath::{GuiRounding as _, OrderedFloat, Vec2, vec2};
 use self_cell::self_cell;
 use skrifa::{GlyphId, MetadataProvider as _};
 use std::collections::BTreeMap;
-use vello_cpu::{color, kurbo};
+use vello_cpu::kurbo;
+use super::glyph_raster::VelloPen;
 
 use crate::{
     TextOptions, TextureAtlas,
@@ -200,6 +201,9 @@ struct DependentFontData<'a> {
     outline_glyphs: skrifa::outline::OutlineGlyphCollection<'a>,
     metrics: skrifa::metrics::Metrics,
     hinting_instance: Option<skrifa::outline::HintingInstance>,
+    // Names and subtitles alternate sizes within one Layers pass. Keep the previous
+    // configured interpreter with the same font owner instead of rebuilding it per row.
+    previous_hinting_instance: Option<skrifa::outline::HintingInstance>,
 }
 
 self_cell! {
@@ -240,16 +244,37 @@ impl FontCell {
         self.with_dependent_mut(|_, font_data| {
             let outline = font_data.outline_glyphs.get(glyph_id)?;
 
-            if let Some(hinting_instance) = &mut font_data.hinting_instance {
+            if font_data.hinting_instance.is_some() {
                 let size = skrifa::instance::Size::new(metrics.scale);
-                if hinting_instance.size() != size
-                    || hinting_instance.location().coords() != location.coords()
-                    || hinting_instance.target() != hinting_target
-                {
-                    hinting_instance
-                        .reconfigure(&font_data.outline_glyphs, size, location, hinting_target)
-                        .ok()?;
+                let matches = |instance: &skrifa::outline::HintingInstance| {
+                    instance.size() == size
+                        && instance.location().coords() == location.coords()
+                        && instance.target() == hinting_target
+                };
+                if !matches(font_data.hinting_instance.as_ref().unwrap()) {
+                    if font_data.previous_hinting_instance.is_none() {
+                        font_data.previous_hinting_instance = Some(
+                            skrifa::outline::HintingInstance::new(
+                                &font_data.outline_glyphs,
+                                size,
+                                location,
+                                hinting_target,
+                            )
+                            .ok()?,
+                        );
+                    }
+                    std::mem::swap(
+                        &mut font_data.hinting_instance,
+                        &mut font_data.previous_hinting_instance,
+                    );
+                    let instance = font_data.hinting_instance.as_mut().unwrap();
+                    if !matches(instance) {
+                        instance
+                            .reconfigure(&font_data.outline_glyphs, size, location, hinting_target)
+                            .ok()?;
+                    }
                 }
+                let hinting_instance = font_data.hinting_instance.as_ref().unwrap();
                 let draw_settings = skrifa::outline::DrawSettings::hinted(hinting_instance, false);
                 outline.draw(draw_settings, &mut pen).ok()?;
             } else {
@@ -270,18 +295,16 @@ impl FontCell {
         let uv_rect = if width == 0 || height == 0 {
             UvRect::default()
         } else {
-            let mut ctx = vello_cpu::RenderContext::new(width, height);
-            ctx.set_transform(kurbo::Affine::translate((-bounds.x0, -bounds.y0)));
-            ctx.set_paint(color::OpaqueColor::<color::Srgb>::WHITE);
-            ctx.fill_path(&path);
-            let mut dest = vello_cpu::Pixmap::new(width, height);
-            let mut resources = vello_cpu::Resources::new();
-            ctx.render(&mut dest, &mut resources);
+            let coverage = super::glyph_raster::rasterize_paths(
+                width, height,
+                [(&path, kurbo::Affine::translate((-bounds.x0, -bounds.y0)), [255; 4])],
+                None,
+            );
 
+            let pixels = coverage.data_as_u8_slice();
             let glyph_pos = {
                 let color_transfer_function = atlas.options().color_transfer_function;
                 let (glyph_pos, image) = atlas.allocate((width as usize, height as usize));
-                let pixels = dest.data_as_u8_slice();
                 for y in 0..height as usize {
                     for x in 0..width as usize {
                         let pixel_offset = 4 * ((y * width as usize) + x);
@@ -311,40 +334,6 @@ impl FontCell {
         };
 
         Some(GlyphAllocation { uv_rect })
-    }
-}
-
-struct VelloPen<'a> {
-    path: &'a mut kurbo::BezPath,
-    x_offset: f64,
-}
-
-impl skrifa::outline::OutlinePen for VelloPen<'_> {
-    fn move_to(&mut self, x: f32, y: f32) {
-        self.path.move_to((x as f64 + self.x_offset, -y as f64));
-    }
-
-    fn line_to(&mut self, x: f32, y: f32) {
-        self.path.line_to((x as f64 + self.x_offset, -y as f64));
-    }
-
-    fn quad_to(&mut self, cx0: f32, cy0: f32, x: f32, y: f32) {
-        self.path.quad_to(
-            (cx0 as f64 + self.x_offset, -cy0 as f64),
-            (x as f64 + self.x_offset, -y as f64),
-        );
-    }
-
-    fn curve_to(&mut self, cx0: f32, cy0: f32, cx1: f32, cy1: f32, x: f32, y: f32) {
-        self.path.curve_to(
-            (cx0 as f64 + self.x_offset, -cy0 as f64),
-            (cx1 as f64 + self.x_offset, -cy1 as f64),
-            (x as f64 + self.x_offset, -y as f64),
-        );
-    }
-
-    fn close(&mut self) {
-        self.path.close_path();
     }
 }
 
@@ -420,6 +409,7 @@ impl FontFace {
                 outline_glyphs: glyphs,
                 metrics,
                 hinting_instance,
+                previous_hinting_instance: None,
             })
         })?;
 

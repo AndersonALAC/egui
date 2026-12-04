@@ -2,6 +2,7 @@
 
 pub mod cursor;
 mod font;
+pub mod glyph_raster;
 mod fonts;
 mod index;
 mod text_layout;

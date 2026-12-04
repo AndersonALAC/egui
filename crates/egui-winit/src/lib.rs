@@ -1,4 +1,5 @@
 //! [`egui`] bindings for [`winit`](https://github.com/rust-windowing/winit).
+//! TrackPaint modification: tablet capture belongs to the shell; see TRACKPAINT-PATCHES.md.
 //!
 //! The library translates winit events to egui, handled copy/paste,
 //! updates the cursor, open links clicked in egui, etc.
@@ -321,6 +322,9 @@ impl State {
         }
 
         match event {
+            // TrackPaint arbitrates tablet capture against committed canvas/chrome geometry
+            // before forwarding GUI pointer events. Do not also synthesize a finger here.
+            WindowEvent::Tablet(_) => EventResponse { repaint: false, consumed: false },
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 let native_pixels_per_point = *scale_factor as f32;
 
@@ -525,6 +529,7 @@ impl State {
             // Things we completely ignore:
             WindowEvent::ActivationTokenDone { .. }
             | WindowEvent::AxisMotion { .. }
+            | WindowEvent::PointerPressure(_)
             | WindowEvent::DoubleTapGesture { .. } => EventResponse {
                 repaint: false,
                 consumed: false,
@@ -2302,8 +2307,10 @@ pub fn short_window_event_description(event: &winit::event::WindowEvent) -> &'st
         WindowEvent::DoubleTapGesture { .. } => "WindowEvent::DoubleTapGesture",
         WindowEvent::RotationGesture { .. } => "WindowEvent::RotationGesture",
         WindowEvent::TouchpadPressure { .. } => "WindowEvent::TouchpadPressure",
+        WindowEvent::PointerPressure(_) => "WindowEvent::PointerPressure",
         WindowEvent::AxisMotion { .. } => "WindowEvent::AxisMotion",
         WindowEvent::Touch { .. } => "WindowEvent::Touch",
+        WindowEvent::Tablet { .. } => "WindowEvent::Tablet",
         WindowEvent::ScaleFactorChanged { .. } => "WindowEvent::ScaleFactorChanged",
         WindowEvent::ThemeChanged { .. } => "WindowEvent::ThemeChanged",
         WindowEvent::Occluded { .. } => "WindowEvent::Occluded",
